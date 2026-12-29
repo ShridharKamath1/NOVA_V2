@@ -1,7 +1,19 @@
 ﻿const { useState, useRef, useEffect } = React;
 
+function resolveApiUrl() {
+  const fallback = `http://${window.location.hostname || "127.0.0.1"}:8000`;
+  const raw = window.NOVA_API_URL;
+  if (!raw || typeof raw !== "string") return fallback;
+  try {
+    const parsed = new URL(raw, window.location.origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return fallback;
+    return parsed.origin;
+  } catch {
+    return fallback;
+  }
+}
 
-const API = window.NOVA_API_URL || "http://127.0.0.1:8000";
+const API = resolveApiUrl();
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const PERSONAS = [
   { id: "friendly", label: "Friendly" },
@@ -12,7 +24,21 @@ const PERSONAS = [
 
 class ApiError extends Error {}
 
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const sanitizeText = (value, maxLen, allowNewlines = false) => {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(
+    allowNewlines ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g : /[\x00-\x1f\x7f]/g,
+    ""
+  );
+  return cleaned.slice(0, maxLen);
+};
+
+const uid = () => {
+  const bytes = new Uint8Array(9);
+  window.crypto.getRandomValues(bytes);
+  return "c_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+};
+
 const clip = (t) => (t.length > 35 ? t.slice(0, 35) + "..." : t);
 const createChat = () => ({
   id: uid(),
@@ -47,7 +73,7 @@ function stripMarkdown(t) {
 
 // Chrome stops long utterances after ~15s, so speak in sentence-sized chunks.
 function splitForSpeech(t) {
-  const sentences = t.match(/[^.!?à¥¤]+[.!?à¥¤]*\s*/g) || [t];
+  const sentences = t.match(/[^.!?।]+[.!?।]*\s*/g) || [t];
   const chunks = [];
   let cur = "";
   for (const s of sentences) {
@@ -60,7 +86,7 @@ function splitForSpeech(t) {
   return chunks;
 }
 
-/* ---------- tiny markdown renderer (no dependency) ---------- */
+/* ---------- safe markdown renderer (React nodes only, no raw HTML) ---------- */
 function inline(text) {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((p, i) => {
     if (p.length > 4 && p.startsWith("**") && p.endsWith("**")) return <strong key={i}>{p.slice(2, -2)}</strong>;
@@ -95,21 +121,337 @@ function TextBlock({ text }) {
 }
 
 function Markdown({ text }) {
-  return text.split("```").map((b, i) =>
+  return String(text || "").split("```").map((b, i) =>
     i % 2 ? <pre key={i}><code>{b.replace(/^[\w-]*\n/, "")}</code></pre> : <TextBlock key={i} text={b} />
+  );
+}
+
+/* ---------- auth screen ---------- */
+function AuthScreen({ setupRequired, signupEnabled, onAuthenticated }) {
+  const [mode, setMode] = useState(setupRequired ? "setup" : "login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (setupRequired) setMode("setup");
+    else if (mode === "setup") setMode("login");
+  }, [setupRequired]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    const cleanUser = sanitizeText(username, 32, false).trim().toLowerCase();
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUser)) {
+      setError("Username must be 3-32 characters (letters, numbers, '.', '_', or '-').");
+      return;
+    }
+    if (mode !== "login") {
+      if (password.length < 12) {
+        setError("Password must be at least 12 characters long.");
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError("Passwords do not match.");
+        return;
+      }
+    } else if (!password) {
+      setError("Please enter your password.");
+      return;
+    }
+
+    const endpoint = mode === "setup" ? "/auth/setup" : mode === "register" ? "/auth/register" : "/auth/login";
+    setSubmitting(true);
+    try {
+      const res = await fetch(`${API}${endpoint}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: cleanUser, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || "Authentication failed.");
+        return;
+      }
+      setPassword("");
+      setConfirmPassword("");
+      onAuthenticated(data.user, data.csrf_token);
+    } catch {
+      setError("Could not connect to the NOVA backend.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="auth-shell">
+      <div className="auth-card">
+        <div className="auth-brand">
+          <img src="/public/nova_logo.png" alt="NOVA Logo" className="brand-icon" />
+          <span>NOVA</span>
+        </div>
+        <h1>
+          {mode === "setup" ? "Create Admin Account" : mode === "register" ? "Create Account" : "Sign in to NOVA"}
+        </h1>
+        <p className="auth-sub">
+          {mode === "setup"
+            ? "Set up your administrator account to secure this assistant. Public sign-up is disabled by default."
+            : mode === "register"
+            ? "Use a strong password (12+ characters, mixed types)."
+            : "Your conversations and memory are private and protected."}
+        </p>
+
+        {error && <div className="notice auth-error">{error}</div>}
+
+        <form onSubmit={handleSubmit} className="auth-form" autoComplete="on">
+          <label>
+            Username
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(sanitizeText(e.target.value, 32, false))}
+              maxLength={32}
+              autoComplete="username"
+              required
+              disabled={submitting}
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value.slice(0, 128))}
+              maxLength={128}
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              required
+              disabled={submitting}
+            />
+          </label>
+          {mode !== "login" && (
+            <label>
+              Confirm password
+              <input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value.slice(0, 128))}
+                maxLength={128}
+                autoComplete="new-password"
+                required
+                disabled={submitting}
+              />
+            </label>
+          )}
+          <button type="submit" className="auth-submit" disabled={submitting}>
+            {submitting ? "Please wait..." : mode === "setup" ? "Create Admin" : mode === "register" ? "Sign Up" : "Sign In"}
+          </button>
+        </form>
+
+        {!setupRequired && signupEnabled && (
+          <button
+            type="button"
+            className="auth-toggle"
+            onClick={() => { setError(""); setMode(mode === "login" ? "register" : "login"); }}
+          >
+            {mode === "login" ? "Need an account? Sign up" : "Already have an account? Sign in"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- admin & security modal ---------- */
+function AdminModal({ apiFetch, currentUser, onClose }) {
+  const [overview, setOverview] = useState(null);
+  const [users, setUsers] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [tab, setTab] = useState("overview");
+  const [error, setError] = useState("");
+  const [newUser, setNewUser] = useState("");
+  const [newPass, setNewPass] = useState("");
+  const [newRole, setNewRole] = useState("user");
+  const [msg, setMsg] = useState("");
+
+  const loadAll = async () => {
+    setError("");
+    try {
+      const [ovRes, uRes, lRes] = await Promise.all([
+        apiFetch("/admin/overview"),
+        apiFetch("/admin/users"),
+        apiFetch("/admin/audit-logs?limit=40"),
+      ]);
+      if (!ovRes.ok || !uRes.ok || !lRes.ok) throw new Error("Failed to load admin data.");
+      setOverview(await ovRes.json());
+      setUsers((await uRes.json()).users || []);
+      setLogs((await lRes.json()).logs || []);
+    } catch (err) {
+      setError(err.message || "Could not load admin panel.");
+    }
+  };
+
+  useEffect(() => { loadAll(); }, []);
+
+  const createUser = async (e) => {
+    e.preventDefault();
+    setError(""); setMsg("");
+    const res = await apiFetch("/admin/users", {
+      method: "POST",
+      body: JSON.stringify({ username: sanitizeText(newUser, 32, false).trim().toLowerCase(), password: newPass, role: newRole }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(data.detail || "Could not create user."); return; }
+    setNewUser(""); setNewPass(""); setMsg(`Created user "${data.user.username}".`);
+    loadAll();
+  };
+
+  const deleteUser = async (id) => {
+    setError(""); setMsg("");
+    const res = await apiFetch(`/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(data.detail || "Could not delete user."); return; }
+    setMsg("User deleted.");
+    loadAll();
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>Admin Security Panel</h2>
+          <button className="modal-close" onClick={onClose} aria-label="Close">×</button>
+        </div>
+        <div className="modal-tabs">
+          <button className={tab === "overview" ? "active" : ""} onClick={() => setTab("overview")}>Overview</button>
+          <button className={tab === "users" ? "active" : ""} onClick={() => setTab("users")}>Users</button>
+          <button className={tab === "logs" ? "active" : ""} onClick={() => setTab("logs")}>Audit Logs</button>
+        </div>
+
+        {error && <div className="notice">{error}</div>}
+        {msg && <div className="notice ok">{msg}</div>}
+
+        {tab === "overview" && overview && (
+          <div className="modal-body">
+            <div className="stat-grid">
+              <div className="stat-box"><span>Users</span><strong>{overview.stats.users}</strong></div>
+              <div className="stat-box"><span>Admins</span><strong>{overview.stats.admins}</strong></div>
+              <div className="stat-box"><span>Conversations</span><strong>{overview.stats.conversations}</strong></div>
+              <div className="stat-box"><span>Active Sessions</span><strong>{overview.stats.active_sessions}</strong></div>
+            </div>
+            <div className="sec-list">
+              <p>Debug mode: <strong>{overview.security.debug_mode ? "ON (unsafe)" : "OFF"}</strong></p>
+              <p>Secure cookies (HTTPS): <strong>{overview.security.cookie_secure ? "ON" : "OFF (local HTTP)"}</strong></p>
+              <p>Public sign-up: <strong>{overview.security.signup_enabled ? "ON" : "OFF"}</strong></p>
+              <p>Server browser tools: <strong>{overview.security.browser_tools_enabled ? "ON" : "OFF"}</strong></p>
+              <p>Groq API key configured: <strong>{overview.has_api_key ? "Yes" : "No"}</strong></p>
+            </div>
+          </div>
+        )}
+
+        {tab === "users" && (
+          <div className="modal-body">
+            <form className="inline-form" onSubmit={createUser}>
+              <input placeholder="Username" value={newUser} onChange={(e) => setNewUser(sanitizeText(e.target.value, 32, false))} maxLength={32} required />
+              <input type="password" placeholder="Password (12+ chars)" value={newPass} onChange={(e) => setNewPass(e.target.value.slice(0, 128))} maxLength={128} required />
+              <select value={newRole} onChange={(e) => setNewRole(e.target.value)}>
+                <option value="user">user</option>
+                <option value="admin">admin</option>
+              </select>
+              <button type="submit">Add</button>
+            </form>
+            <div className="table-wrap">
+              {users.map((u) => (
+                <div className="list-row" key={u.id}>
+                  <div>
+                    <strong>{u.username}</strong> <span className="pill">{u.role}</span>
+                    <span className="muted"> · {u.conversation_count} chats{u.locked ? " · locked" : ""}</span>
+                  </div>
+                  {u.id !== currentUser.id && (
+                    <button className="danger-btn" onClick={() => deleteUser(u.id)}>Delete</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tab === "logs" && (
+          <div className="modal-body table-wrap">
+            {logs.length === 0 ? <p className="muted">No audit events yet.</p> : logs.map((l) => (
+              <div className="list-row" key={l.id}>
+                <div>
+                  <strong>{l.event}</strong>
+                  <span className="muted"> · {l.username || "anon"} · {l.ip || "?"}</span>
+                  {l.details && <div className="muted small">{l.details}</div>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- change password modal ---------- */
+function PasswordModal({ apiFetch, onClose }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [ok, setOk] = useState("");
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setError(""); setOk("");
+    if (newPassword.length < 12) { setError("New password must be at least 12 characters."); return; }
+    if (newPassword !== confirmPassword) { setError("Passwords do not match."); return; }
+    const res = await apiFetch("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(data.detail || "Could not update password."); return; }
+    setCurrentPassword(""); setNewPassword(""); setConfirmPassword("");
+    setOk(data.message || "Password updated.");
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card small" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>Change Password</h2>
+          <button className="modal-close" onClick={onClose} aria-label="Close">×</button>
+        </div>
+        {error && <div className="notice">{error}</div>}
+        {ok && <div className="notice ok">{ok}</div>}
+        <form onSubmit={submit} className="auth-form">
+          <label>Current password
+            <input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value.slice(0, 128))} maxLength={128} required autoComplete="current-password" />
+          </label>
+          <label>New password (12+ chars)
+            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value.slice(0, 128))} maxLength={128} required autoComplete="new-password" />
+          </label>
+          <label>Confirm new password
+            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value.slice(0, 128))} maxLength={128} required autoComplete="new-password" />
+          </label>
+          <button type="submit" className="auth-submit">Update Password</button>
+        </form>
+      </div>
+    </div>
   );
 }
 
 /* ---------- app ---------- */
 function App() {
-  const [chats, setChats] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem("nova_chats"));
-      if (Array.isArray(saved) && saved.length > 0) return saved;
-    } catch { /* fall through */ }
-    return [createChat()];
-  });
-  const [activeChatId, setActiveChatId] = useState(() => localStorage.getItem("nova_active_chat"));
+  const [authState, setAuthState] = useState({ loading: true, setupRequired: false, signupEnabled: false, user: null });
+  const csrfRef = useRef("");
+
+  const [chats, setChats] = useState([createChat()]);
+  const [activeChatId, setActiveChatId] = useState(null);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [listening, setListening] = useState(false);
@@ -120,6 +462,11 @@ function App() {
   const [activity, setActivity] = useState("");
   const [online, setOnline] = useState(true);
   const [drawer, setDrawer] = useState(false);
+  const [renamingId, setRenamingId] = useState(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
 
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
@@ -136,15 +483,84 @@ function App() {
   const messages = activeChat?.messages || [];
   const persona = activeChat?.persona || "friendly";
 
-  useEffect(() => { localStorage.setItem("nova_chats", JSON.stringify(chats)); }, [chats]);
-  useEffect(() => { if (activeChat) localStorage.setItem("nova_active_chat", activeChat.id); }, [activeChat]);
+  const clearSessionState = () => {
+    csrfRef.current = "";
+    const fresh = createChat();
+    setChats([fresh]);
+    setActiveChatId(fresh.id);
+    setShowAdmin(false);
+    setShowPassword(false);
+  };
+
+  const apiFetch = async (path, options = {}) => {
+    const method = (options.method || "GET").toUpperCase();
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && csrfRef.current) {
+      headers["X-CSRF-Token"] = csrfRef.current;
+    }
+    const res = await fetch(`${API}${path}`, {
+      ...options,
+      method,
+      headers,
+      credentials: "include",
+    });
+    if (res.status === 401 && path !== "/auth/me" && path !== "/auth/login") {
+      clearSessionState();
+      setAuthState((s) => ({ ...s, user: null, loading: false }));
+    }
+    return res;
+  };
+
+  const loadConversations = async () => {
+    try {
+      const res = await apiFetch("/conversations");
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = Array.isArray(data.conversations) ? data.conversations : [];
+      if (list.length > 0) {
+        setChats(list);
+        setActiveChatId(list[0].id);
+      } else {
+        const fresh = createChat();
+        setChats([fresh]);
+        setActiveChatId(fresh.id);
+      }
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const statusRes = await fetch(`${API}/auth/status`, { credentials: "include" });
+        const st = await statusRes.json();
+        setOnline(statusRes.ok);
+        if (st.authenticated) {
+          const meRes = await fetch(`${API}/auth/me`, { credentials: "include" });
+          if (meRes.ok) {
+            const me = await meRes.json();
+            csrfRef.current = me.csrf_token || "";
+            setAuthState({ loading: false, setupRequired: false, signupEnabled: !!st.signup_enabled, user: me.user });
+            await loadConversations();
+            return;
+          }
+        }
+        setAuthState({ loading: false, setupRequired: !!st.setup_required, signupEnabled: !!st.signup_enabled, user: null });
+      } catch {
+        setOnline(false);
+        setAuthState({ loading: false, setupRequired: false, signupEnabled: false, user: null });
+      }
+    })();
+  }, []);
+
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "auto" }); }, [messages, loading]);
   useEffect(() => {
     speakRepliesRef.current = speakReplies;
     localStorage.setItem("nova_speak", speakReplies ? "on" : "off");
   }, [speakReplies]);
 
-  // Warm up the browser voice list and check the backend.
   useEffect(() => {
     window.speechSynthesis?.getVoices();
     const ping = () =>
@@ -159,7 +575,22 @@ function App() {
     if (el) { el.style.height = "auto"; el.style.height = Math.min(el.scrollHeight, 140) + "px"; }
   }, [message]);
 
-  /* ----- chat state helpers (by id, so switching chats mid-reply is safe) ----- */
+  const handleAuthenticated = async (user, csrfToken) => {
+    csrfRef.current = csrfToken || "";
+    setAuthState({ loading: false, setupRequired: false, signupEnabled: authState.signupEnabled, user });
+    await loadConversations();
+  };
+
+  const handleLogout = async () => {
+    resetVoice();
+    try {
+      await apiFetch("/auth/logout", { method: "POST" });
+    } catch { /* ignore */ }
+    clearSessionState();
+    setAuthState((s) => ({ ...s, user: null }));
+  };
+
+  /* ----- chat state helpers ----- */
   const patchChat = (id, fn) =>
     setChats((prev) => prev.map((c) => (c.id === id ? { ...fn(c), updatedAt: Date.now() } : c)));
   const patchLast = (id, patch) =>
@@ -221,7 +652,6 @@ function App() {
 
   const startListening = () => {
     if (!SR) { setNotice("Speech recognition isn't supported in this browser. Please use Chrome or Edge."); return; }
-    // Never listen while NOVA is speaking or thinking, and never run two sessions.
     if (recRef.current || busyRef.current || speakingRef.current) return;
 
     const rec = new SR();
@@ -237,7 +667,7 @@ function App() {
         if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
         else interim += e.results[i][0].transcript;
       }
-      setMessage((finalText + interim).trim());
+      setMessage(sanitizeText((finalText + interim).trim(), 5000, true));
     };
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
@@ -253,7 +683,7 @@ function App() {
     rec.onend = () => {
       recRef.current = null;
       setListening(false);
-      const text = finalText.trim();
+      const text = sanitizeText(finalText.trim(), 5000, true);
       if (text) { sendRef.current(text); return; }
       if (conversationModeRef.current) {
         if (!busyRef.current && !speakingRef.current) setTimeout(() => listenRef.current(), 400);
@@ -280,7 +710,7 @@ function App() {
 
   /* ----- sending ----- */
   const sendMessage = async (spoken) => {
-    const text = (spoken ?? message).trim();
+    const text = sanitizeText(spoken ?? message, 5000, true).trim();
     if (!text || busyRef.current || !activeChat) return;
     const chatId = activeChat.id;
 
@@ -299,12 +729,14 @@ function App() {
     let reply = "";
     let failed = false;
     try {
-      const res = await fetch(`${API}/chat/stream`, {
+      const res = await apiFetch("/chat/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: text, conversation_id: chatId, persona }),
       });
-      if (!res.ok || !res.body) throw new Error("request failed");
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({}));
+        throw new ApiError(errData.detail || "Request failed.");
+      }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -323,7 +755,7 @@ function App() {
             reply += ev.text;
             patchLast(chatId, { text: reply });
           } else if (ev.type === "tool") {
-            setActivity(`Using ${ev.name.replace(/_/g, " ")}...`);
+            setActivity(`Using ${sanitizeText(String(ev.name || ""), 60, false).replace(/_/g, " ")}...`);
           } else if (ev.type === "done") {
             reply = ev.reply;
             patchLast(chatId, { text: reply });
@@ -348,7 +780,7 @@ function App() {
     }
 
     if (failed) {
-      if (conversationModeRef.current) endHandsFree(); // don't loop on a failing request
+      if (conversationModeRef.current) endHandsFree();
       return;
     }
     if (speakRepliesRef.current || conversationModeRef.current) {
@@ -382,25 +814,44 @@ function App() {
     setDrawer(false);
   };
 
-  const renameChat = (id) => {
-    const chat = chats.find((c) => c.id === id);
-    if (!chat) return;
-    const name = window.prompt("Enter a new conversation name:", chat.title);
-    if (name === null) return;
-    if (!name.trim()) { alert("Conversation name cannot be empty."); return; }
-    setChats((prev) => prev.map((c) => (c.id === id ? { ...c, title: name.trim() } : c)));
+  const startRename = (chat) => {
+    setConfirmDeleteId(null);
+    setRenamingId(chat.id);
+    setRenameDraft(chat.title);
+  };
+
+  const saveRename = async (id) => {
+    const clean = sanitizeText(renameDraft, 100, false).trim();
+    if (!clean) { setNotice("Conversation name cannot be empty."); return; }
+    const target = chats.find((c) => c.id === id);
+    if (target && target.messages.length > 0) {
+      const res = await apiFetch(`/conversations/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: clean }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        setNotice(d.detail || "Could not rename conversation.");
+        return;
+      }
+    }
+    setChats((prev) => prev.map((c) => (c.id === id ? { ...c, title: clean } : c)));
+    setRenamingId(null);
   };
 
   const deleteChat = async (id) => {
-    const chat = chats.find((c) => c.id === id);
-    if (!chat || !window.confirm(`Delete "${chat.title}"?`)) return;
-    try {
-      const res = await fetch(`${API}/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("delete failed");
-    } catch {
-      alert("Could not delete the conversation. Please check that NOVA's backend is running.");
-      return;
+    const target = chats.find((c) => c.id === id);
+    if (!target) return;
+    if (target.messages.length > 0) {
+      try {
+        const res = await apiFetch(`/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (!res.ok && res.status !== 404) throw new Error("delete failed");
+      } catch {
+        setNotice("Could not delete the conversation. Please check that NOVA's backend is running.");
+        return;
+      }
     }
+    setConfirmDeleteId(null);
     if (id === activeChat.id) resetVoice();
     const remaining = chats.filter((c) => c.id !== id);
     if (remaining.length === 0) {
@@ -415,16 +866,40 @@ function App() {
 
   const changePersona = (id) => patchChat(activeChat.id, (c) => ({ ...c, persona: id }));
 
+  if (authState.loading) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card"><p className="auth-sub">Loading NOVA...</p></div>
+      </div>
+    );
+  }
+
+  if (!authState.user) {
+    return (
+      <AuthScreen
+        setupRequired={authState.setupRequired}
+        signupEnabled={authState.signupEnabled}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   const sorted = chats.slice().sort((a, b) => b.updatedAt - a.updatedAt);
   const lastIsEmptyStreaming = (m) => m.streaming && !m.text;
 
   return (
     <div className="app">
       {drawer && <div className="overlay" onClick={() => setDrawer(false)} />}
+      {showAdmin && authState.user.role === "admin" && (
+        <AdminModal apiFetch={apiFetch} currentUser={authState.user} onClose={() => setShowAdmin(false)} />
+      )}
+      {showPassword && (
+        <PasswordModal apiFetch={apiFetch} onClose={() => setShowPassword(false)} />
+      )}
 
       <aside className={`sidebar ${drawer ? "open" : ""}`}>
         <div className="brand">
-          <img src="\public\nova_logo.png" alt="NOVA Logo" className="brand-icon"/>
+          <img src="/public/nova_logo.png" alt="NOVA Logo" className="brand-icon" />
           <span>NOVA</span>
         </div>
         <button className="new-chat" onClick={newChat}><span>＋</span> New chat</button>
@@ -435,29 +910,67 @@ function App() {
             <div
               key={chat.id}
               className={`history-item ${chat.id === activeChat.id ? "selected" : ""}`}
-              onClick={() => openChat(chat.id)}
+              onClick={() => renamingId !== chat.id && openChat(chat.id)}
             >
-              <span className="history-title">{chat.title}</span>
-              <div className="history-actions">
-                <button title="Rename conversation" onClick={(e) => { e.stopPropagation(); renameChat(chat.id); }}>✎</button>
-                <button className="del" title="Delete conversation" onClick={(e) => { e.stopPropagation(); deleteChat(chat.id); }}>×</button>
-              </div>
+              {renamingId === chat.id ? (
+                <div className="rename-inline" onClick={(e) => e.stopPropagation()}>
+                  <input
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(sanitizeText(e.target.value, 100, false))}
+                    maxLength={100}
+                    autoFocus
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") saveRename(chat.id);
+                      if (e.key === "Escape") setRenamingId(null);
+                    }}
+                  />
+                  <button onClick={() => saveRename(chat.id)} title="Save">✓</button>
+                  <button onClick={() => setRenamingId(null)} title="Cancel">×</button>
+                </div>
+              ) : (
+                <>
+                  <span className="history-title">{chat.title}</span>
+                  <div className="history-actions">
+                    {confirmDeleteId === chat.id ? (
+                      <>
+                        <button className="del" title="Confirm delete" onClick={(e) => { e.stopPropagation(); deleteChat(chat.id); }}>Delete</button>
+                        <button title="Cancel" onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(null); }}>No</button>
+                      </>
+                    ) : (
+                      <>
+                        <button title="Rename conversation" onClick={(e) => { e.stopPropagation(); startRename(chat); }}>✎</button>
+                        <button className="del" title="Delete conversation" onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(chat.id); }}>×</button>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           ))}
         </div>
 
         <div className="sidebar-bottom">
           <div className="profile">
-            <div className="profile-avatar">N</div>
-            <div><p>NOVA Assistant</p><span>Personal AI</span></div>
+            <div className="profile-avatar">{authState.user.username.slice(0, 1).toUpperCase()}</div>
+            <div className="profile-info">
+              <p>{authState.user.username}</p>
+              <span>{authState.user.role === "admin" ? "Administrator" : "User"}</span>
+            </div>
+          </div>
+          <div className="sidebar-links">
+            {authState.user.role === "admin" && (
+              <button onClick={() => setShowAdmin(true)}>Admin Panel</button>
+            )}
+            <button onClick={() => setShowPassword(true)}>Password</button>
+            <button className="logout-btn" onClick={handleLogout}>Sign Out</button>
           </div>
         </div>
       </aside>
 
       <main className="main">
         <header className="topbar">
-          <button className="menu" onClick={() => setDrawer(true)} aria-label="Open conversations">â˜°</button>
-          <span className="model-name">NOVA </span>
+          <button className="menu" onClick={() => setDrawer(true)} aria-label="Open conversations">☰</button>
+          <span className="model-name">NOVA</span>
 
           <div className="top-controls">
             <label className="persona">
@@ -524,7 +1037,8 @@ function App() {
               ref={inputRef}
               rows={1}
               value={message}
-              onChange={(e) => setMessage(e.target.value)}
+              maxLength={5000}
+              onChange={(e) => setMessage(sanitizeText(e.target.value, 5000, true))}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
               }}
@@ -554,4 +1068,3 @@ function App() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(<React.StrictMode><App /></React.StrictMode>);
-

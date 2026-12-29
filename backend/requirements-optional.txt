@@ -1,2 +1,0 @@
-# Optional: enables the web_search tool. Uses native modules, which Windows Application Control may block.
-ddgs

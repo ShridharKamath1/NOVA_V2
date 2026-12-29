@@ -1,7 +1,13 @@
 # Install pydantic FIRST (see README) so no native pydantic_core is pulled in:
 #   pip install --no-binary pydantic "pydantic==1.10.27"
-fastapi==0.99.1
-uvicorn>=0.30
-groq>=0.11.0
-python-dotenv
-requests
+# FastAPI 0.125.0 is the latest release compatible with pure-Python Pydantic 1.10.x.
+pydantic==1.10.27
+fastapi==0.125.0
+starlette>=0.49.1,<0.51.0
+uvicorn>=0.58.0
+groq>=1.7.0
+python-dotenv>=1.2.5
+requests>=2.34.2
+urllib3>=2.8.1
+idna>=3.22
+chardet>=7.8.0
